@@ -7,7 +7,18 @@
  | |_) | (_) | |_| | | | (_| | (_) | (_| | | | |  __/
  |____/ \___/ \__,_|_|  \__, |\___/ \__, |_| |_|\___|
                         |___/        |___/
-       [ BOURGOGNE // Pi Zero 2 W Standalone CLI ]
+
+  [ BOURGOGNE v0.1 // HOST: 172.30.1.8      OTG: OFF ]
+  --------------------------------------------------------
+   1 BadUSB - PC        (USB HID keyboard/macros)
+   2 BadUSB - Mobile    (USB OTG / BLE HID tests)
+   3 BLE Test           (Scan / GATT / security check)
+   4 Wi-Fi Check        (AP list / IP & port checks)
+   5 GPIO Inspect       (Pin levels / status summary)
+   6 Scripts & Logs     (Payloads & log viewer)
+   0 Exit
+  --------------------------------------------------------
+  Select [0-6] >
 ```
 # Bourgogne
 
