@@ -1,5 +1,14 @@
 # Project-Bourgogne
 
+```text
+  ____                                       _
+ | __ )  ___  _   _ _ __ __ _  ___   __ _ _ __   ___
+ |  _ \ / _ \| | | | '__/ _` |/ _ \ / _` | '_ \ / _ \
+ | |_) | (_) | |_| | | | (_| | (_) | (_| | | | |  __/
+ |____/ \___/ \__,_|_|  \__, |\___/ \__, |_| |_|\___|
+                        |___/        |___/
+       [ BOURGOGNE // Pi Zero 2 W Standalone CLI ]
+
 # Bourgogne
 
 A standalone, SSH-CLI master menu for **Raspberry Pi Zero 2 W** designed around Flipper Zero-inspired workflows without external RF, NFC, RFID, or IR modules.
