@@ -1,653 +1,616 @@
-cat <<'EOF' > ~/install.sh
+cat <<'EOF' > ~/flipper-pi/install.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE="$HOME/flipper-pi"
-BIN="$BASE/bin/bourgogne"
-LINK="/usr/local/bin/bourgogne"
-BADUSB_SHARED="$BASE/modules/badusb/shared"
-PC_DIR="$BASE/modules/badusb/pc"
-MOBILE_DIR="$BASE/modules/badusb/mobile"
-BLE_DIR="$BASE/modules/ble"
-LOG_DIR="$BASE/logs"
+BASE_DIR="$HOME/flipper-pi"
+BIN_DIR="$BASE_DIR/bin"
+BLE_DIR="$BASE_DIR/modules/ble"
+USB_DIR="$BASE_DIR/modules/usb"
+LOG_DIR="$BASE_DIR/logs"
+SNAP_DIR="$LOG_DIR/snapshots"
+BAK_DIR="$BASE_DIR/backups/$(date +%Y%m%d_%H%M%S)"
 
-echo "[1/7] Preparing directories & backup..."
-mkdir -p "$BASE/bin" "$PC_DIR" "$MOBILE_DIR" "$BADUSB_SHARED" "$BLE_DIR" "$LOG_DIR"
-if [ -f "$BIN" ]; then
-cp "$BIN" "${BIN}.bak.$(date +%s)"
-fi
+mkdir -p "$BIN_DIR" "$BLE_DIR" "$USB_DIR" "$LOG_DIR" "$SNAP_DIR" "$BAK_DIR"
 
-echo "[2/7] Checking dwc2 overlay & kernel modules..."
-NEED_REBOOT=0
-if [ -f /boot/firmware/config.txt ] && ! grep -q '^dtoverlay=dwc2' /boot/firmware/config.txt; then
-echo 'dtoverlay=dwc2' | sudo tee -a /boot/firmware/config.txt >/dev/null
-NEED_REBOOT=1
-fi
-printf 'dwc2\nlibcomposite\n' | sudo tee /etc/modules-load.d/bourgogne-hid.conf >/dev/null
+# Backup existing files before replacing
+for f in "$BIN_DIR/bourgogne" "$BLE_DIR/ble_test.py" "$USB_DIR/badusb_status.sh" "$USB_DIR/usb_gadget.sh" "$USB_DIR/hid_test.py"; do
+  [[ -f "$f" ]] && cp -a "$f" "$BAK_DIR/" || true
+done
 
-echo "[3/7] Installing bluez, rfkill & boot BT recovery service..."
-sudo apt-get update -y
-sudo apt-get install -y bluez rfkill
-sudo tee /etc/systemd/system/bourgogne-bt-fix.service >/dev/null <<'SEOF'
+# 1. Bluetooth recovery service
+sudo tee /etc/systemd/system/bourgogne-bt-fix.service >/dev/null <<'UNIT'
 [Unit]
-Description=Bourgogne Bluetooth unblock and HCI recovery
+Description=Bourgogne Bluetooth Recovery Guard
 After=bluetooth.service
 Wants=bluetooth.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/rfkill unblock bluetooth
-ExecStart=/bin/systemctl restart bluetooth
-ExecStart=-/usr/bin/hciconfig hci0 up
+ExecStart=/bin/sh -c 'rfkill unblock bluetooth || true; hciconfig hci0 up || true; bluetoothctl --timeout 3 power on || true'
 
 [Install]
 WantedBy=multi-user.target
-SEOF
+UNIT
+
 sudo systemctl daemon-reload
-sudo systemctl enable bourgogne-bt-fix.service
-sudo rfkill unblock bluetooth || true
-sudo systemctl restart bluetooth || true
-sudo hciconfig hci0 up || true
+sudo systemctl enable bourgogne-bt-fix.service >/dev/null 2>&1 || true
 
-echo "[4/7] Writing BadUSB shared gadget & runners..."
-cat <<'GEOF' > "$BADUSB_SHARED/hid_gadget.sh"
-#!/usr/bin/env bash
-set -euo pipefail
-
-GADGET="/sys/kernel/config/usb_gadget/bourgogne_kbd"
-DEV="/dev/hidg0"
-
-up_gadget() {
-sudo modprobe dwc2 libcomposite
-if [ -d "$GADGET" ]; then
-echo "[OK] Gadget already ON."
-return 0
-fi
-sudo mkdir -p "$GADGET"
-echo 0x1d6b | sudo tee "$GADGET/idVendor" >/dev/null
-echo 0x0104 | sudo tee "$GADGET/idProduct" >/dev/null
-echo 0x0100 | sudo tee "$GADGET/bcdDevice" >/dev/null
-echo 0x0200 | sudo tee "$GADGET/bcdUSB" >/dev/null
-
-sudo mkdir -p "$GADGET/strings/0x409"
-echo "0123456789" | sudo tee "$GADGET/strings/0x409/serialnumber" >/dev/null
-echo "Bourgogne" | sudo tee "$GADGET/strings/0x409/manufacturer" >/dev/null
-echo "Bourgogne HID Keyboard" | sudo tee "$GADGET/strings/0x409/product" >/dev/null
-
-sudo mkdir -p "$GADGET/configs/c.1/strings/0x409"
-echo "Config 1: HID" | sudo tee "$GADGET/configs/c.1/strings/0x409/configuration" >/dev/null
-echo 250 | sudo tee "$GADGET/configs/c.1/MaxPower" >/dev/null
-
-sudo mkdir -p "$GADGET/functions/hid.usb0"
-echo 1 | sudo tee "$GADGET/functions/hid.usb0/protocol" >/dev/null
-echo 1 | sudo tee "$GADGET/functions/hid.usb0/subclass" >/dev/null
-echo 8 | sudo tee "$GADGET/functions/hid.usb0/report_length" >/dev/null
-
-printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' \
-| sudo tee "$GADGET/functions/hid.usb0/report_desc" >/dev/null
-
-sudo ln -sf "$GADGET/functions/hid.usb0" "$GADGET/configs/c.1/"
-
-UDC=$(ls /sys/class/udc | head -n 1 || true)
-if [ -z "$UDC" ]; then
-echo "[ERR] No UDC found. Connect OTG data port or reboot after overlay setup." >&2
-exit 1
-fi
-echo "$UDC" | sudo tee "$GADGET/UDC" >/dev/null
-echo "[OK] Gadget ON ($UDC)."
-}
-
-down_gadget() {
-if [ ! -d "$GADGET" ]; then
-echo "[OK] Gadget already OFF."
-return 0
-fi
-echo "" | sudo tee "$GADGET/UDC" >/dev/null 2>&1 || true
-sudo rm -rf "$GADGET/configs/c.1/hid.usb0" 2>/dev/null || true
-sudo rmdir "$GADGET/configs/c.1/strings/0x409" "$GADGET/configs/c.1" 2>/dev/null || true
-sudo rmdir "$GADGET/functions/hid.usb0" 2>/dev/null || true
-sudo rmdir "$GADGET/strings/0x409" "$GADGET" 2>/dev/null || true
-echo "[OK] Gadget OFF."
-}
-
-status_gadget() {
-if [ -e "$DEV" ]; then
-echo "READY"
-else
-echo "OFF"
-fi
-}
-
-case "${1:-status}" in
-up) up_gadget ;;
-down) down_gadget ;;
-status) status_gadget ;;
-*) echo "Usage: $0 {up|down|status}"; exit 1 ;;
-esac
-GEOF
-chmod +x "$BADUSB_SHARED/hid_gadget.sh"
-
-cat <<'PEOF' > "$PC_DIR/01_hello_notepad.txt"
-DELAY 800
-WIN_R
-DELAY 400
-STRING notepad
-ENTER
-DELAY 600
-STRING Hello from Bourgogne!
-ENTER
-PEOF
-
-cat <<'MEOF' > "$MOBILE_DIR/01_hello_notes.txt"
-DELAY 800
-SEARCH
-DELAY 500
-STRING notes
-ENTER
-DELAY 600
-STRING Hello from Bourgogne Mobile!
-ENTER
-MEOF
-
-cat <<'PCREOF' > "$BADUSB_SHARED/pc_runner.py"
+# 2. BLE module (scan, r-rescan, snapshot diff, Key/UUID summary, GATT, PAIR+RETRY, btmon)
+cat <<'PY' > "$BLE_DIR/ble_test.py"
 #!/usr/bin/env python3
 from pathlib import Path
-import sys
-import time
-
-HID_DEV = Path("/dev/hidg0")
-KEYMAP = {
-**{chr(ord("a") + i): 0x04 + i for i in range(26)},
-"1": 0x1E, "2": 0x1F, "3": 0x20, "4": 0x21, "5": 0x22,
-"6": 0x23, "7": 0x24, "8": 0x25, "9": 0x26, "0": 0x27,
-" ": 0x2C, "-": 0x2D, "=": 0x2E, "[": 0x2F, "]": 0x30,
-"\\": 0x31, ";": 0x33, "'": 0x34, "`": 0x35, ",": 0x36,
-".": 0x37, "/": 0x38, "!": (0x1E, 0x02), "@": (0x1F, 0x02),
-"#": (0x20, 0x02), "$": (0x21, 0x02), "%": (0x22, 0x02),
-"^": (0x23, 0x02), "&": (0x24, 0x02), "*": (0x25, 0x02),
-"(": (0x26, 0x02), ")": (0x27, 0x02), "_": (0x2D, 0x02),
-"+": (0x2E, 0x02), ":": (0x33, 0x02), '"': (0x34, 0x02),
-"?": (0x38, 0x02),
-}
-
-def send_report(fh, mod: int, key: int) -> None:
-fh.write(bytes([mod, 0x00, key, 0x00, 0x00, 0x00, 0x00, 0x00]))
-fh.flush()
-time.sleep(0.02)
-fh.write(bytes(8))
-fh.flush()
-time.sleep(0.02)
-
-def type_text(fh, text: str) -> None:
-for ch in text:
-    if ch.isupper():
-        code = KEYMAP.get(ch.lower())
-        if isinstance(code, int):
-            send_report(fh, 0x02, code)
-        continue
-    mapped = KEYMAP.get(ch)
-    if mapped is None:
-        continue
-    if isinstance(mapped, tuple):
-        code, mod = mapped
-        send_report(fh, mod, code)
-    else:
-        send_report(fh, 0x00, mapped)
-
-def main() -> None:
-if len(sys.argv) < 3:
-    print("Usage: pc_runner.py <script_path> <dry|run>")
-    sys.exit(1)
-script_path = Path(sys.argv[1])
-mode = sys.argv[2].lower()
-steps = [l.strip() for l in script_path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.strip().startswith("#")]
-print(f"\n--- PC BadUSB ({mode.upper()}): {script_path.name} ---")
-for s in steps:
-    print(f"  {s}")
-if mode != "run":
-    print("\n[DRY-RUN] No HID reports sent.")
-    return
-if not HID_DEV.exists():
-    print(f"\n[ERR] {HID_DEV} missing. Run 'g' in menu 1 first.")
-    sys.exit(2)
-with HID_DEV.open("r+b", buffering=0) as fh:
-    for s in steps:
-        if s.startswith("DELAY "):
-            time.sleep(int(s.split()[1]) / 1000.0)
-        elif s == "ENTER":
-            send_report(fh, 0x00, 0x28)
-        elif s == "WIN_R":
-            send_report(fh, 0x08, 0x15)
-        elif s.startswith("STRING "):
-            type_text(fh, s[7:])
-print("\n[OK] Payload sent.")
-
-if __name__ == "__main__":
-main()
-PCREOF
-chmod +x "$BADUSB_SHARED/pc_runner.py"
-
-cat <<'MREOF' > "$BADUSB_SHARED/mobile_runner.py"
-#!/usr/bin/env python3
-from pathlib import Path
-import sys
-import time
-
-HID_DEV = Path("/dev/hidg0")
-KEYMAP = {
-**{chr(ord("a") + i): 0x04 + i for i in range(26)},
-"1": 0x1E, "2": 0x1F, "3": 0x20, "4": 0x21, "5": 0x22,
-"6": 0x23, "7": 0x24, "8": 0x25, "9": 0x26, "0": 0x27,
-" ": 0x2C, "-": 0x2D, "=": 0x2E, "[": 0x2F, "]": 0x30,
-"\\": 0x31, ";": 0x33, "'": 0x34, "`": 0x35, ",": 0x36,
-".": 0x37, "/": 0x38, "!": (0x1E, 0x02), "@": (0x1F, 0x02),
-"#": (0x20, 0x02), "$": (0x21, 0x02), "%": (0x22, 0x02),
-"^": (0x23, 0x02), "&": (0x24, 0x02), "*": (0x25, 0x02),
-"(": (0x26, 0x02), ")": (0x27, 0x02), "_": (0x2D, 0x02),
-"+": (0x2E, 0x02), ":": (0x33, 0x02), '"': (0x34, 0x02),
-"?": (0x38, 0x02),
-}
-
-def send_report(fh, mod: int, key: int) -> None:
-fh.write(bytes([mod, 0x00, key, 0x00, 0x00, 0x00, 0x00, 0x00]))
-fh.flush()
-time.sleep(0.03)
-fh.write(bytes(8))
-fh.flush()
-time.sleep(0.03)
-
-def type_text(fh, text: str) -> None:
-for ch in text:
-    if ch.isupper():
-        code = KEYMAP.get(ch.lower())
-        if isinstance(code, int):
-            send_report(fh, 0x02, code)
-        continue
-    mapped = KEYMAP.get(ch)
-    if mapped is None:
-        continue
-    if isinstance(mapped, tuple):
-        code, mod = mapped
-        send_report(fh, mod, code)
-    else:
-        send_report(fh, 0x00, mapped)
-
-def main() -> None:
-if len(sys.argv) < 3:
-    print("Usage: mobile_runner.py <script_path> <dry|run>")
-    sys.exit(1)
-script_path = Path(sys.argv[1])
-mode = sys.argv[2].lower()
-steps = [l.strip() for l in script_path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.strip().startswith("#")]
-print(f"\n--- Mobile BadUSB ({mode.upper()}): {script_path.name} ---")
-for s in steps:
-    print(f"  {s}")
-if mode != "run":
-    print("\n[DRY-RUN] No HID reports sent.")
-    return
-if not HID_DEV.exists():
-    print(f"\n[ERR] {HID_DEV} missing. Run 'g' in menu 2 first.")
-    sys.exit(2)
-with HID_DEV.open("r+b", buffering=0) as fh:
-    for s in steps:
-        if s.startswith("DELAY "):
-            time.sleep(int(s.split()[1]) / 1000.0)
-        elif s == "ENTER":
-            send_report(fh, 0x00, 0x28)
-        elif s == "TAB":
-            send_report(fh, 0x00, 0x2B)
-        elif s == "BACK":
-            send_report(fh, 0x00, 0x29)
-        elif s == "HOME":
-            send_report(fh, 0x08, 0x0B)
-        elif s == "SEARCH":
-            send_report(fh, 0x08, 0x16)
-        elif s.startswith("STRING "):
-            type_text(fh, s[7:])
-print("\n[OK] Mobile payload sent.")
-
-if __name__ == "__main__":
-main()
-MREOF
-chmod +x "$BADUSB_SHARED/mobile_runner.py"
-
-echo "[5/7] Writing BLE Test module (ble_test.py)..."
-python3 - <<'PY'
-import pathlib, textwrap
-
-ble_code = textwrap.dedent("""\
-#!/usr/bin/env python3
-from datetime import datetime
-from pathlib import Path
+import datetime
 import re
-import shutil
 import subprocess
 import sys
 import time
 
 LOG_DIR = Path.home() / "flipper-pi/logs"
+SNAP_DIR = LOG_DIR / "snapshots"
 SCAN_LOG = LOG_DIR / "ble_scan_latest.log"
 GATT_LOG = LOG_DIR / "ble_gatt_latest.log"
-DEV_RE = re.compile(r"(?:Device|\\[NEW\\] Device)\\s+([0-9A-F:]{17})\\s+(.*)", re.IGNORECASE)
-UUID_RE = re.compile(r"\\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\b", re.IGNORECASE)
-STD_16_PREFIXES = ("000018", "00002a", "000029")
+BTMON_LOG = LOG_DIR / "btmon_capture.bts"
 
-def run_cmd(args, timeout=12):
-    try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
-        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
-    except subprocess.TimeoutExpired:
-        return 124, "[TIMEOUT]"
-    except FileNotFoundError:
-        return 127, f"[MISSING] {args[0]}"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+MAC_RE = re.compile(r"\b([0-9A-F]{2}(?::[0-9A-F]{2}){5})\b", re.I)
 
-def strip_ansi(text):
-    return re.sub(r"\\x1b\\[[0-9;]*[A-Za-z]", "", text)
 
-def recover_adapter():
-    run_cmd(["sudo", "rfkill", "unblock", "bluetooth"], timeout=6)
-    run_cmd(["sudo", "systemctl", "start", "bluetooth"], timeout=8)
-    run_cmd(["sudo", "hciconfig", "hci0", "up"], timeout=6)
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
 
-def adapter_status():
-    sections = []
-    for cmd, title in [
-        (["rfkill", "list", "bluetooth"], "rfkill"),
-        (["hciconfig", "-a"], "hciconfig"),
-        (["bluetoothctl", "show"], "controller"),
-    ]:
-        if shutil.which(cmd[0]):
-            _, out = run_cmd(cmd, timeout=6)
-            sections.append(f"[{title}]\\n{out or '(empty)'}")
-    return "\\n\\n".join(sections)
 
-def parse_devices(raw):
-    found = {}
-    for line in strip_ansi(raw).splitlines():
-        m = DEV_RE.search(line)
-        if m:
-            mac = m.group(1).upper()
-            name = m.group(2).strip() or "(unknown)"
-            if mac not in found or found[mac] == "(unknown)":
-                found[mac] = name
-    return sorted(found.items())
-
-def scan_ble(seconds=10):
-    if not shutil.which("bluetoothctl"):
-        return [], "[ERR] bluetoothctl not found."
-    def once(sec):
-        proc = subprocess.Popen(
-            ["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, bufsize=1,
-        )
-        try:
-            assert proc.stdin is not None
-            proc.stdin.write("power on\\nscan on\\n")
-            proc.stdin.flush()
-            time.sleep(max(1, sec))
-            proc.stdin.write("scan off\\ndevices\\nexit\\n")
-            proc.stdin.flush()
-            out, _ = proc.communicate(timeout=14)
-            return out or ""
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, _ = proc.communicate()
-            return (out or "") + "\\n[WARN] Scan timed out."
-    raw = once(seconds)
-    if "org.bluez.Error.NotReady" in raw or "org.bluez.Error.Failed" in raw:
-        recover_adapter()
-        time.sleep(1.5)
-        raw = once(seconds)
-    return parse_devices(raw), raw
-
-def is_custom_uuid(uuid):
-    u = uuid.lower()
-    if not u.endswith("-0000-1000-8000-00805f9b34fb"):
-        return True
-    return not u.startswith(STD_16_PREFIXES)
-
-def inspect_gatt(mac, wait_sec=5):
-    if not shutil.which("bluetoothctl"):
-        return "[ERR] bluetoothctl not found.", ""
-    mac = mac.strip().upper()
+def run_btctl(commands: list[str], sleep_between: float = 1.0, timeout: int = 18) -> str:
     proc = subprocess.Popen(
-        ["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, bufsize=1,
+        ["bluetoothctl"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
     )
     raw = ""
     try:
         assert proc.stdin is not None
-        proc.stdin.write("power on\\n")
+        for cmd in commands:
+            proc.stdin.write(cmd + "\n")
+            proc.stdin.flush()
+            time.sleep(sleep_between)
+        proc.stdin.write("exit\n")
         proc.stdin.flush()
-        time.sleep(1.0)
-        proc.stdin.write(f"connect {mac}\\n")
-        proc.stdin.flush()
-        time.sleep(max(2, wait_sec))
-        proc.stdin.write(f"menu gatt\\nlist-attributes\\nattribute-info\\nback\\ndisconnect {mac}\\nexit\\n")
-        proc.stdin.flush()
-        out, _ = proc.communicate(timeout=16)
+        out, _ = proc.communicate(timeout=timeout)
         raw = out or ""
     except subprocess.TimeoutExpired:
         proc.kill()
         out, _ = proc.communicate()
-        raw = (out or "") + "\\n[WARN] GATT inspection timed out."
+        raw = (out or "") + "\n[WARN] bluetoothctl timed out."
+    return raw
+
+
+def status_report() -> str:
+    hciconf = subprocess.run(["hciconfig", "-a"], capture_output=True, text=True).stdout
+    rfk = subprocess.run(["rfkill", "list", "bluetooth"], capture_output=True, text=True).stdout
+    svc = subprocess.run(["systemctl", "is-active", "bluetooth"], capture_output=True, text=True).stdout.strip()
+    lines = [f"BLUETOOTH_SERVICE: {svc or 'unknown'}"]
+    for ln in rfk.splitlines():
+        if "blocked" in ln.lower():
+            lines.append(ln.strip())
+    for ln in hciconf.splitlines():
+        if any(k in ln for k in ("hci0:", "BD Address:", "UP RUNNING", "DOWN")):
+            lines.append(ln.strip())
+    return "\n".join(lines)
+
+
+def scan_ble(duration: int = 10) -> tuple[list[tuple[str, str, str]], str]:
+    proc = subprocess.Popen(
+        ["bluetoothctl"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    raw = ""
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write("power on\nscan off\nscan on\n")
+        proc.stdin.flush()
+        time.sleep(max(3, duration))
+        proc.stdin.write("scan off\ninfo\nexit\n")
+        proc.stdin.flush()
+        out, _ = proc.communicate(timeout=duration + 12)
+        raw = out or ""
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+        raw = (out or "") + "\n[WARN] Scan timed out."
+
+    clean = strip_ansi(raw)
+    devices: dict[str, list[str]] = {}
+    for line in clean.splitlines():
+        m = MAC_RE.search(line)
+        if not m:
+            continue
+        mac = m.group(1).upper()
+        rssi = ""
+        rm = re.search(r"RSSI:\s*(-?\d+|0x[0-9a-fA-F]+)", line)
+        if rm:
+            rssi = rm.group(1)
+        name = ""
+        parts = line.split(mac, 1)[-1].strip()
+        if "RSSI:" not in parts and parts:
+            name = parts
+        entry = devices.setdefault(mac, ["", ""])
+        if name and not entry[0]:
+            entry[0] = name
+        if rssi:
+            entry[1] = rssi
+
+    rows = [(mac, v[0] or "Unknown", v[1] or "-") for mac, v in sorted(devices.items())]
+    return rows, clean
+
+
+def inspect_gatt(mac: str) -> tuple[str, str]:
+    mac = mac.strip().upper()
+    raw = run_btctl(
+        ["power on", "scan off", f"connect {mac}", f"info {mac}"],
+        sleep_between=2.0,
+        timeout=20,
+    )
     clean = strip_ansi(raw)
     connected = ("Connection successful" in clean) or ("Connected: yes" in clean)
-    uuids = []
-    for m in UUID_RE.finditer(clean):
-        u = m.group(1).lower()
-        if u not in uuids:
-            uuids.append(u)
-    attrs = [
-        line.strip() for line in clean.splitlines()
-        if any(k in line.lower() for k in ("primary service", "characteristic", "descriptor", "flags", "uuid"))
-        and (UUID_RE.search(line) or "flags" in line.lower())
-    ]
-    lines = [f"TARGET: {mac}", f"CONNECTED: {'YES' if connected else 'NO'}"]
-    if not connected:
-        lines.append("GATT: UNKNOWN (connect failed; pairing or range check needed)")
-        return "\\n".join(lines), raw
-    lines.append(f"GATT: {'YES' if uuids else 'NO / EMPTY'} (UUID count: {len(uuids)})")
-    if uuids:
-        lines.append("\\n[UUID Classification]")
-        for u in uuids[:25]:
-            kind = "CUSTOM" if is_custom_uuid(u) else "STANDARD"
-            lines.append(f"  - {u}  [{kind}]")
-    flags_blob = " ".join(attrs).lower()
-    lines.append("\\n[Capabilities & Security Summary]")
-    lines.append(f"  Readable : {'YES' if 'read' in flags_blob else 'NO / UNDETECTED'}")
-    lines.append(f"  Writable : {'YES' if ('write' in flags_blob or 'write-without-response' in flags_blob) else 'NO / UNDETECTED'}")
-    lines.append(f"  Notify   : {'YES' if ('notify' in flags_blob or 'indicate' in flags_blob) else 'NO / UNDETECTED'}")
-    sec = any(k in flags_blob for k in ("encrypt", "secure", "authenticated", "authoriz"))
-    lines.append(f"  Secure   : {'LIKELY SECURE' if sec else 'NOT EXPLICITLY SECURE / CHECK PAIRING'}")
-    return "\\n".join(lines), raw
+    report = "\n".join(
+        [
+            f"TARGET: {mac}",
+            f"CONNECTED: {'YES' if connected else 'NO'}",
+            f"GATT: {'AVAILABLE' if connected else 'UNKNOWN (connect failed; pairing or range check needed)'}",
+        ]
+    )
+    return report, clean
 
-def main():
-    mode = (sys.argv[1] if len(sys.argv) > 1 else "status").lower()
-    ts = datetime.now().isoformat(timespec="seconds")
+
+def pair_and_retry_gatt(mac: str) -> tuple[str, str]:
+    mac = mac.strip().upper()
+    raw = run_btctl(
+        [
+            "power on",
+            "scan off",
+            "agent NoInputNoOutput",
+            "default-agent",
+            f"trust {mac}",
+            f"pair {mac}",
+            f"connect {mac}",
+            f"info {mac}",
+        ],
+        sleep_between=2.5,
+        timeout=26,
+    )
+    clean = strip_ansi(raw)
+    connected = ("Connection successful" in clean) or ("Connected: yes" in clean)
+    paired = "Paired: yes" in clean
+    trusted = "Trusted: yes" in clean
+    report = "\n".join(
+        [
+            f"TARGET: {mac} (PAIR+RETRY)",
+            f"CONNECTED: {'YES' if connected else 'NO'}",
+            f"PAIRED: {'YES' if paired else 'NO'} | TRUSTED: {'YES' if trusted else 'NO'}",
+        ]
+    )
+    return report, clean
+
+
+def print_err_tail(log_path: Path) -> None:
+    if not log_path.exists():
+        return
+    txt = log_path.read_text(encoding="utf-8", errors="replace")
+    errs = [
+        ln.strip()
+        for ln in txt.splitlines()
+        if any(k in ln.lower() for k in ("error", "failed", "denied", "timeout", "inprogress", "not available"))
+    ]
+    tail = txt.splitlines()[-25:]
+    print(f"\n--- [CONNECTED: NO] {log_path.name} (errors & tail) ---")
+    print("[ERR LINES]")
+    for ln in errs[-12:]:
+        print(ln)
+    print("[TAIL]")
+    for ln in tail:
+        print(ln)
+
+
+def save_snapshot(label: str, rows: list[tuple[str, str, str]], raw: str) -> Path:
+    SNAP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = SNAP_DIR / f"snap_{stamp}_{label}.log"
+    summary = "\n".join(f"{m}\t{n}\t{r}" for m, n, r in rows)
+    path.write_text(summary + "\n--- RAW ---\n" + raw + "\n", encoding="utf-8")
+    return path
+
+
+def adv_summary() -> str:
+    paths = [p for p in (SCAN_LOG, GATT_LOG) if p.exists()]
+    if not paths:
+        return "[INFO] No BLE logs found."
+    out = []
+    for p in paths:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        matches = re.findall(
+            r"(Device [0-9A-F:]+.*|Name:.*|UUID:.*|ManufacturerData\.Key:.*|ManufacturerData\.Value:.*|AdvertisingFlags:.*)",
+            txt,
+            re.I,
+        )
+        out.append(f"=== {p.name} ===")
+        out.extend(matches[-30:] or ["(no adv fields)"])
+    return "\n".join(out)
+
+
+def btmon_summary() -> str:
+    if not BTMON_LOG.exists():
+        return "[INFO] No btmon_capture.bts found."
+    res = subprocess.run(["btmon", "-r", str(BTMON_LOG)], capture_output=True, text=True)
+    lines = [
+        ln.strip()
+        for ln in res.stdout.splitlines()
+        if re.search(r"connect|disconnect|att |smp |status:|error", ln, re.I)
+    ]
+    return "\n".join(lines[-30:] or ["(no matching HCI events)"])
+
+
+def interactive_scan_and_connect() -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    while True:
+        rows, raw = scan_ble(10)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        header = [f"[{ts}] BLE SCAN (10s)"] + [f"{i+1:2d}  {m}  {n}  (RSSI {r})" for i, (m, n, r) in enumerate(rows)]
+        SCAN_LOG.write_text("\n".join(header) + "\n\n--- RAW ---\n" + raw + "\n", encoding="utf-8")
+        print("\n" + "\n".join(header))
+        print(f"[SAVED] {SCAN_LOG}")
+
+        choice = input("\nEnter index or MAC (r rescan, b cancel) > ").strip()
+        if not choice or choice.lower() == "b":
+            return
+        if choice.lower() == "r":
+            continue
+
+        if choice.isdigit():
+            idx = int(choice) - 1
+            if idx < 0 or idx >= len(rows):
+                print("[ERR] Index out of range.")
+                continue
+            mac = rows[idx][0]
+        else:
+            mac = choice.upper()
+
+        report, raw_g = inspect_gatt(mac)
+        GATT_LOG.write_text(f"[{ts}] BLE GATT {mac}\n{report}\n\n--- RAW ---\n{raw_g}\n", encoding="utf-8")
+        print("\n" + report)
+        print(f"[SAVED] {GATT_LOG}")
+
+        if "CONNECTED: NO" in report:
+            ans = input("\nTry trust + pair + reconnect? [y/N] > ").strip().lower()
+            if ans == "y":
+                r2, raw2 = pair_and_retry_gatt(mac)
+                with GATT_LOG.open("a", encoding="utf-8") as fh:
+                    fh.write(f"\n[{ts}] PAIR+RETRY {mac}\n{r2}\n--- RAW2 ---\n{raw2}\n")
+                print("\n" + r2)
+            print_err_tail(GATT_LOG)
+        return
+
+
+def main() -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    mode = sys.argv[1] if len(sys.argv) > 1 else "status"
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
     if mode == "status":
-        print(adapter_status())
+        print(status_report())
     elif mode == "scan":
-        sec = int(sys.argv[2]) if len(sys.argv) > 2 else 10
-        devs, raw = scan_ble(sec)
-        summary = "\\n".join(f"{mac}  {name}" for mac, name in devs) if devs else "(no BLE devices found)"
-        SCAN_LOG.write_text(f"[{ts}] BLE SCAN {sec}s\\n{summary}\\n\\n--- RAW ---\\n{raw}\\n", encoding="utf-8")
-        print(summary)
-        print(f"\\n[SAVED] {SCAN_LOG}")
+        dur = int(sys.argv[2]) if len(sys.argv) > 2 else 10
+        rows, raw = scan_ble(dur)
+        out = [f"[{ts}] BLE SCAN ({dur}s)"] + [f"{i+1:2d}  {m}  {n}  (RSSI {r})" for i, (m, n, r) in enumerate(rows)]
+        SCAN_LOG.write_text("\n".join(out) + "\n\n--- RAW ---\n" + raw + "\n", encoding="utf-8")
+        print("\n".join(out))
+        print(f"[SAVED] {SCAN_LOG}")
+    elif mode == "snapshot":
+        label = sys.argv[2] if len(sys.argv) > 2 else "snap"
+        rows, raw = scan_ble(8)
+        p = save_snapshot(label, rows, raw)
+        print(f"[SAVED] {p} ({len(rows)} devices)")
+        snaps = sorted(SNAP_DIR.glob("snap_*.log"))
+        if len(snaps) >= 2:
+            a = set(snaps[-2].read_text(encoding="utf-8").split("--- RAW ---")[0].splitlines())
+            b = set(snaps[-1].read_text(encoding="utf-8").split("--- RAW ---")[0].splitlines())
+            print("--- DIFF (added / removed) ---")
+            for x in sorted(b - a):
+                print("+ " + x)
+            for x in sorted(a - b):
+                print("- " + x)
+    elif mode == "adv-summary":
+        print(adv_summary())
+    elif mode == "btmon-summary":
+        print(btmon_summary())
+    elif mode == "interactive":
+        interactive_scan_and_connect()
     elif mode == "connect":
         if len(sys.argv) < 3:
             print("Usage: ble_test.py connect <MAC>")
             sys.exit(1)
-        report, raw = inspect_gatt(sys.argv[2])
-        GATT_LOG.write_text(f"[{ts}] BLE GATT {sys.argv[2]}\\n{report}\\n\\n--- RAW ---\\n{raw}\\n", encoding="utf-8")
+        mac = sys.argv[2].strip().upper()
+        report, raw_g = inspect_gatt(mac)
+        GATT_LOG.write_text(f"[{ts}] BLE GATT {mac}\n{report}\n\n--- RAW ---\n{raw_g}\n", encoding="utf-8")
         print(report)
-        print(f"\\n[SAVED] {GATT_LOG}")
+        print(f"\n[SAVED] {GATT_LOG}")
+        if "CONNECTED: NO" in report:
+            try:
+                ans = input("\nTry trust + pair + reconnect? [y/N] > ").strip().lower()
+            except EOFError:
+                ans = ""
+            if ans == "y":
+                r2, raw2 = pair_and_retry_gatt(mac)
+                with GATT_LOG.open("a", encoding="utf-8") as fh:
+                    fh.write(f"\n[{ts}] PAIR+RETRY {mac}\n{r2}\n--- RAW2 ---\n{raw2}\n")
+                print("\n" + r2)
+            print_err_tail(GATT_LOG)
+    elif mode == "btmon":
+        print(f"[INFO] Capturing HCI to {BTMON_LOG} (Ctrl+C to stop)...")
+        subprocess.run(["sudo", "btmon", "-w", str(BTMON_LOG)], check=False)
     else:
-        print("Usage: ble_test.py {status|scan [sec]|connect <MAC>}")
-        sys.exit(1)
+        print("Usage: ble_test.py [status|scan|snapshot|adv-summary|btmon-summary|interactive|connect <MAC>|btmon]")
+
 
 if __name__ == "__main__":
     main()
-""")
-p = pathlib.Path.home() / "flipper-pi/modules/ble/ble_test.py"
-p.write_text(ble_code, encoding="utf-8")
-p.chmod(0o755)
 PY
+chmod +x "$BLE_DIR/ble_test.py"
 
-echo "[6/7] Writing master CLI ~/flipper-pi/bin/bourgogne..."
-cat <<'BEOF' > "$BIN"
+# 3. USB / BadUSB status, gadget switcher (hid / rndis / off), and HID test
+cat <<'SH' > "$USB_DIR/badusb_status.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+echo "=== USB GADGET / OTG ==="
+ls -la /sys/kernel/config/usb_gadget 2>/dev/null || echo "configfs usb_gadget not mounted"
+ls -la /dev/hidg* 2>/dev/null || echo "no /dev/hidg* device"
+lsusb || true
+SH
+chmod +x "$USB_DIR/badusb_status.sh"
+
+cat <<'SH' > "$USB_DIR/usb_gadget.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+
+GADGET="/sys/kernel/config/usb_gadget/bourgogne"
+MODE="${1:-status}"
+
+udc_name() {
+  ls /sys/class/udc 2>/dev/null | head -n 1 || true
+}
+
+gadget_off() {
+  if [[ -d "$GADGET" ]]; then
+    echo "" | sudo tee "$GADGET/UDC" >/dev/null 2>&1 || true
+    sudo rm -rf "$GADGET/configs/c.1/functions/"* "$GADGET/configs/c.1/strings/"* "$GADGET/functions/"* "$GADGET/strings/"* "$GADGET/configs/c.1" "$GADGET" 2>/dev/null || true
+  fi
+  sudo modprobe -r g_ether libcomposite 2>/dev/null || true
+  echo "[OK] USB gadget stopped."
+}
+
+gadget_hid() {
+  local udc
+  udc="$(udc_name)"
+  [[ -n "$udc" ]] || { echo "[ERR] No UDC controller found (check dtoverlay=dwc2)." >&2; exit 1; }
+  gadget_off
+  sudo modprobe libcomposite
+  sudo mkdir -p "$GADGET/strings/0x409" "$GADGET/configs/c.1/strings/0x409" "$GADGET/functions/hid.usb0"
+  echo 0x1d6b | sudo tee "$GADGET/idVendor" >/dev/null
+  echo 0x0104 | sudo tee "$GADGET/idProduct" >/dev/null
+  echo "Bourgogne HID" | sudo tee "$GADGET/strings/0x409/product" >/dev/null
+  echo "Config 1" | sudo tee "$GADGET/configs/c.1/strings/0x409/configuration" >/dev/null
+  echo 1 | sudo tee "$GADGET/functions/hid.usb0/protocol" >/dev/null
+  echo 1 | sudo tee "$GADGET/functions/hid.usb0/subclass" >/dev/null
+  echo 8 | sudo tee "$GADGET/functions/hid.usb0/report_length" >/dev/null
+  printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x05\x75\x01\x05\x08\x19\x01\x29\x05\x91\x02\x95\x01\x75\x03\x91\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' | sudo tee "$GADGET/functions/hid.usb0/report_desc" >/dev/null
+  sudo ln -sf "$GADGET/functions/hid.usb0" "$GADGET/configs/c.1/"
+  echo "$udc" | sudo tee "$GADGET/UDC" >/dev/null
+  echo "[OK] HID gadget active on /dev/hidg0."
+}
+
+gadget_rndis() {
+  gadget_off
+  sudo modprobe g_ether || { echo "[ERR] Failed to load g_ether." >&2; exit 1; }
+  echo "[OK] RNDIS/Ethernet gadget (g_ether) active."
+}
+
+case "$MODE" in
+  hid) gadget_hid ;;
+  rndis) gadget_rndis ;;
+  off) gadget_off ;;
+  status) bash "$USB_DIR/badusb_status.sh" ;;
+  *) echo "Usage: usb_gadget.sh [status|hid|rndis|off]" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$USB_DIR/usb_gadget.sh"
+
+cat <<'PY' > "$USB_DIR/hid_test.py"
 #!/usr/bin/env python3
-from datetime import datetime
 from pathlib import Path
-import re
-import subprocess
 import sys
+import time
 
-BASE = Path.home() / "flipper-pi"
-LOG_FILE = BASE / "logs/events.log"
-
-def log_event(tag: str, detail: str) -> None:
-LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-ts = datetime.now().isoformat(timespec="seconds")
-with LOG_FILE.open("a", encoding="utf-8") as fh:
-    fh.write(f"[{ts}] {tag}: {detail}\n")
-
-def gadget_status() -> str:
-return "READY" if Path("/dev/hidg0").exists() else "OFF"
-
-def badusb_menu(kind: str) -> None:
-sub = "pc" if kind == "pc" else "mobile"
-title = "BadUSB - PC" if kind == "pc" else "BadUSB - Mobile"
-runner = BASE / f"modules/badusb/shared/{kind}_runner.py"
-gadget_sh = BASE / "modules/badusb/shared/hid_gadget.sh"
-script_dir = BASE / f"modules/badusb/{sub}"
-script_dir.mkdir(parents=True, exist_ok=True)
-scripts = sorted(p for p in script_dir.iterdir() if p.is_file())
-
-print(f"\n=== {title} ===")
-print("  g  Gadget ON  (enable /dev/hidg0)")
-print("  d  Gadget OFF (disable /dev/hidg0)")
-for idx, sp in enumerate(scripts, start=1):
-    print(f"  {idx}  {sp.name}")
-print("  b  Back")
-sel = input("Select > ").strip().lower()
-
-if sel == "b":
-    return
-if sel in ("g", "d"):
-    cmd = "up" if sel == "g" else "down"
-    subprocess.run([str(gadget_sh), cmd], check=False)
-    log_event(f"GADGET_{cmd.upper()}", f"badusb.{sub}")
-    input("Press Enter...")
-    return
-if sel.isdigit() and 1 <= int(sel) <= len(scripts):
-    sp = scripts[int(sel) - 1]
-    mode = input("Mode [dry/run] (default dry) > ").strip().lower() or "dry"
-    rc = subprocess.run(["python3", str(runner), str(sp), mode], check=False).returncode
-    log_event(f"BADUSB_{sub.upper()}_{mode.upper()}", f"{sp.name} rc={rc}")
-    input("Press Enter...")
-
-def ble_test_menu() -> None:
-runner = BASE / "modules/ble/ble_test.py"
-scan_log = BASE / "logs/ble_scan_latest.log"
-gatt_log = BASE / "logs/ble_gatt_latest.log"
-
-print("\n=== BLE Test ===")
-print("  1  Adapter status")
-print("  2  BLE Scan (10s)")
-print("  3  BLE Connect (GATT / R-W / Custom / Security)")
-print("  4  Last scan & GATT log")
-print("  b  Back")
-sel = input("Select > ").strip().lower()
-
-if sel == "b":
-    return
-if sel == "1":
-    rc = subprocess.run(["python3", str(runner), "status"], check=False).returncode
-    log_event("BLE_STATUS", f"rc={rc}")
-    input("Press Enter...")
-elif sel == "2":
-    rc = subprocess.run(["python3", str(runner), "scan", "10"], check=False).returncode
-    log_event("BLE_SCAN_10S", f"rc={rc}")
-    input("Press Enter...")
-elif sel == "3":
-    macs = []
-    if scan_log.exists():
-        for line in scan_log.read_text(encoding="utf-8").splitlines():
-            m = re.match(r"^([0-9A-F:]{17})\s+(.*)$", line.strip(), re.IGNORECASE)
-            if m:
-                macs.append((m.group(1).upper(), m.group(2).strip()))
-    if macs:
-        print("\nRecent scanned devices:")
-        for idx, (mac, name) in enumerate(macs, start=1):
-            print(f"  {idx}  {mac}  {name}")
-    target = input("Enter index or MAC > ").strip()
-    mac = macs[int(target) - 1][0] if (target.isdigit() and 1 <= int(target) <= len(macs)) else target.upper()
-    if not re.match(r"^[0-9A-F:]{17}$", mac):
-        print("Invalid MAC address.")
-        input("Press Enter...")
-        return
-    rc = subprocess.run(["python3", str(runner), "connect", mac], check=False).returncode
-    log_event("BLE_CONNECT_GATT", f"{mac} rc={rc}")
-    input("Press Enter...")
-elif sel == "4":
-    for lp in (scan_log, gatt_log):
-        if lp.exists():
-            print(f"\n--- {lp.name} ---")
-            print(lp.read_text(encoding="utf-8")[-1500:])
-    input("Press Enter...")
-
-def placeholder_menu(title: str) -> None:
-print(f"\n=== {title} ===")
-print("  Not implemented yet.")
-input("Press Enter...")
+DEV = Path("/dev/hidg0")
+KEYMAP = {
+    "a": 0x04, "b": 0x05, "c": 0x06, "d": 0x07, "e": 0x08, "f": 0x09, "g": 0x0A,
+    "h": 0x0B, "i": 0x0C, "j": 0x0D, "k": 0x0E, "l": 0x0F, "m": 0x10, "n": 0x11,
+    "o": 0x12, "p": 0x13, "q": 0x14, "r": 0x15, "s": 0x16, "t": 0x17, "u": 0x18,
+    "v": 0x19, "w": 0x1A, "x": 0x1B, "y": 0x1C, "z": 0x1D,
+    "1": 0x1E, "2": 0x1F, "3": 0x20, "4": 0x21, "5": 0x22, "6": 0x23, "7": 0x24,
+    "8": 0x25, "9": 0x26, "0": 0x27, " ": 0x2C, "\n": 0x28,
+}
 
 def main() -> None:
-menus = [
-    ("1", "BadUSB - PC", "On-demand HID gadget + payload"),
-    ("2", "BadUSB - Mobile", "On-demand HID gadget + mobile payload"),
-    ("3", "BLE Test", "Scan / GATT / security check"),
-    ("4", "Wi-Fi Check", "Reserved"),
-    ("5", "RF/NFC Stub", "Reserved"),
-    ("6", "Logs", "Recent events"),
-]
-while True:
-    print("\n================ BOURGOGNE ================")
-    print(f"  HID Gadget: {gadget_status()}")
-    for k, name, desc in menus:
-        print(f"  {k}  {name:<16} {desc}")
-    print("  0  Exit")
-    print("-------------------------------------------")
-    choice = input("Select [0-6] > ").strip().lower()
-    if choice == "0":
-        sys.exit(0)
-    elif choice == "1":
-        badusb_menu("pc")
-    elif choice == "2":
-        badusb_menu("mobile")
-    elif choice == "3":
-        ble_test_menu()
-    elif choice == "6":
-        if LOG_FILE.exists():
-            print("\n" + LOG_FILE.read_text(encoding="utf-8")[-1500:])
-        else:
-            print("\nNo events yet.")
-        input("Press Enter...")
-    elif choice in ("4", "5"):
-        placeholder_menu(dict((k, n) for k, n, _ in menus)[choice])
+    if not DEV.exists():
+        print("[ERR] /dev/hidg0 not found. Switch OTG gadget to HID first.")
+        sys.exit(1)
+    text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else "hello"
+    with DEV.open("wb", buffering=0) as fh:
+        for ch in text.lower():
+            code = KEYMAP.get(ch)
+            if code is None:
+                continue
+            fh.write(bytes([0, 0, code, 0, 0, 0, 0, 0]))
+            time.sleep(0.02)
+            fh.write(bytes(8))
+            time.sleep(0.02)
+    print(f"[OK] Sent HID keystrokes: {text!r}")
 
 if __name__ == "__main__":
-main()
-BEOF
-chmod +x "$BIN"
-sudo ln -sf "$BIN" "$LINK"
+    main()
+PY
+chmod +x "$USB_DIR/hid_test.py"
 
-echo "[7/7] Syntax check..."
-python3 -m py_compile "$BIN" "$BADUSB_SHARED/pc_runner.py" "$BADUSB_SHARED/mobile_runner.py" "$BLE_DIR/ble_test.py"
-echo "[OK] Bourgogne full install complete."
-if [ "$NEED_REBOOT" -eq 1 ]; then
-echo "[WARN] dtoverlay=dwc2 added. Run 'sudo reboot' before using HID gadget."
-fi
+# 4. Master CLI: bourgogne (0-6 menu)
+cat <<'SH' > "$BIN_DIR/bourgogne"
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_DIR="$HOME/flipper-pi"
+BLE_PY="$BASE_DIR/modules/ble/ble_test.py"
+USB_SH="$BASE_DIR/modules/usb/badusb_status.sh"
+GADGET_SH="$BASE_DIR/modules/usb/usb_gadget.sh"
+HID_PY="$BASE_DIR/modules/usb/hid_test.py"
+LOG_DIR="$BASE_DIR/logs"
+
+get_ip() {
+  hostname -I 2>/dev/null | awk '{print $1}'
+}
+
+get_otg_state() {
+  if [[ -d /sys/kernel/config/usb_gadget/bourgogne ]] && [[ -n "$(cat /sys/kernel/config/usb_gadget/bourgogne/UDC 2>/dev/null || true)" ]]; then
+    echo "HID"
+  elif lsmod 2>/dev/null | grep -q "^g_ether"; then
+    echo "RNDIS"
+  else
+    echo "STANDBY"
+  fi
+}
+
+banner() {
+  clear
+  local ip otg
+  ip="$(get_ip)"; ip="${ip:-N/A}"
+  otg="$(get_otg_state)"
+  cat <<EOF
+  ____                        _
+ | __ )  ___  _   _ _ __ __ _| | _____  _ __   ___
+ |  _ \ / _ \| | | | '__/ _\` | |/ _ \| '_ \ / _ \
+ | |_) | (_) | |_| | | | (_| | | (_) | | | |  __/
+ |____/ \___/ \__,_|_|  \__, |_|\___/|_| |_|\___|
+                        |___/        BOURGOGNE v0.1
+  HOST IP: ${ip}   |   OTG: ${otg}
+  ---------------------------------------------------
+  [0] Exit
+  [1] System & BT Guard Status
+  [2] BadUSB / OTG (Status / HID / RNDIS / Keystroke)
+  [3] BLE Test (Scan / Rescan / Connect / Pair+Retry)
+  [4] BLE btmon HCI Capture
+  [5] View Logs (Scan / GATT / Adv Key+UUID / btmon)
+  [6] Run BT Recovery Guard (bt-fix)
 EOF
-chmod +x ~/install.sh && ~/install.sh
+}
+
+usb_menu() {
+  while true; do
+    echo ""
+    echo "--- BADUSB / OTG ---"
+    echo "[1] OTG Status"
+    echo "[2] Switch Gadget: HID (/dev/hidg0)"
+    echo "[3] Switch Gadget: RNDIS (g_ether)"
+    echo "[4] Stop Gadget (off)"
+    echo "[5] Send HID Keystroke Test"
+    echo "[0] Back"
+    read -r -p "Select [0-5] > " sub
+    case "$sub" in
+      1) bash "$USB_SH"; read -r -p "Please Enter..." _ ;;
+      2) bash "$GADGET_SH" hid; read -r -p "Please Enter..." _ ;;
+      3) bash "$GADGET_SH" rndis; read -r -p "Please Enter..." _ ;;
+      4) bash "$GADGET_SH" off; read -r -p "Please Enter..." _ ;;
+      5)
+        read -r -p "Text to type > " txt
+        python3 "$HID_PY" "$txt"
+        read -r -p "Please Enter..." _
+        ;;
+      0) return ;;
+      *) echo "Invalid option." ;;
+    esac
+  done
+}
+
+ble_menu() {
+  while true; do
+    echo ""
+    echo "--- BLE TEST ---"
+    echo "[1] BT Status"
+    echo "[2] 10s Scan"
+    echo "[3] Scan & Connect (r rescan, PAIR+RETRY)"
+    echo "[4] Snapshot & Diff (before/after)"
+    echo "[0] Back"
+    read -r -p "Select [0-4] > " sub
+    case "$sub" in
+      1) python3 "$BLE_PY" status; read -r -p "Please Enter..." _ ;;
+      2) python3 "$BLE_PY" scan 10; read -r -p "Please Enter..." _ ;;
+      3) python3 "$BLE_PY" interactive; read -r -p "Please Enter..." _ ;;
+      4)
+        read -r -p "Snapshot label (e.g. open/close) > " lbl
+        python3 "$BLE_PY" snapshot "${lbl:-snap}"
+        read -r -p "Please Enter..." _
+        ;;
+      0) return ;;
+      *) echo "Invalid option." ;;
+    esac
+  done
+}
+
+while true; do
+  banner
+  read -r -p "Select [0-6] > " opt
+  case "$opt" in
+    0) exit 0 ;;
+    1)
+      python3 "$BLE_PY" status
+      uptime
+      read -r -p "Please Enter..." _
+      ;;
+    2) usb_menu ;;
+    3) ble_menu ;;
+    4)
+      python3 "$BLE_PY" btmon
+      read -r -p "Please Enter..." _
+      ;;
+    5)
+      ls -lh "$LOG_DIR" 2>/dev/null || true
+      echo "--- ADV KEY / UUID SUMMARY ---"
+      python3 "$BLE_PY" adv-summary
+      echo "--- BTMON SUMMARY ---"
+      python3 "$BLE_PY" btmon-summary
+      read -r -p "Please Enter..." _
+      ;;
+    6)
+      sudo systemctl start bourgogne-bt-fix.service
+      python3 "$BLE_PY" status
+      read -r -p "Please Enter..." _
+      ;;
+    *)
+      echo "Invalid option."
+      sleep 1
+      ;;
+  esac
+done
+SH
+chmod +x "$BIN_DIR/bourgogne"
+
+sudo ln -sf "$BIN_DIR/bourgogne" /usr/local/bin/bourgogne
+
+python3 -m py_compile "$BLE_PY" "$HID_PY"
+bash -n "$BIN_DIR/bourgogne" "$USB_SH" "$USB_DIR/usb_gadget.sh" "$BASE_DIR/install.sh"
+echo "[OK] Bourgogne full install complete. Backups: $BAK_DIR"
+EOF
+chmod +x ~/flipper-pi/install.sh
+~/flipper-pi/install.sh
